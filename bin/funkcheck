@@ -1,0 +1,737 @@
+#!/usr/bin/env bash
+#
+# funkcheck - finds audio that is lower quality than its container claims
+#
+# Files are graded A (~real) to F (~fake).
+#
+
+set -euo pipefail
+
+# sudo resets PATH, and the other shed tools live next to this one
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd):$PATH"
+
+##
+# constants
+##
+
+IMAGE="${FUNKCHECK_IMAGE:-lscr.io/linuxserver/ffmpeg:latest}"
+VENV="${XDG_CACHE_HOME:-$HOME/.cache}/shed/funkcheck-venv"
+LABEL="shed.funkcheck"  # marks our containers so purge can find strays
+SEP=$'\037'  # field separator between the analyzer and the renderer
+
+##
+# colors
+##
+
+if [ -t 1 ] && command -v tput >/dev/null 2>&1 && [ -n "${TERM:-}" ]; then
+  BLD=$(tput bold)
+  ITA=$(tput sitm)
+  RST=$(tput sgr0)
+  RED=$(tput setaf 1)
+  GRN=$(tput setaf 2)
+  YLW=$(tput setaf 3)
+  MGN=$(tput setaf 5)
+  CYN=$(tput setaf 6)
+else
+  BLD=; ITA=; RST=; RED=; GRN=; YLW=; MGN=; CYN=
+fi
+
+##
+# helpers
+##
+
+usage() {
+  local me
+  me=$(basename -- "$0")
+  cat << HEREDOC
+${BLD}usage${RST}: $me [options] <path> [path ...]
+       $me purge [-f]
+
+${BLD}description${RST}:
+  Decodes all audio files under the given path and looks at spectra for
+  signs that the funk is being faked (see https://fakinthefunk.net).
+  Everything is read-only with respect to source files. The main checks are:
+
+   1. Lossless files (flac, alac, wav, ...) with a lowpass cutoff (mp3 128k 
+      stops ~16 kHz, 320k stops ~20.5 kHz, etc.) indicating source was lossy.
+   2. Hi-res files that are actually just upsampled 44.1/48 kHz.
+   3. Files that claim 24-bit but actually only use 16 bits.
+   4. Lossy files whose bitrate promises more bandwidth than they carry.
+   5. Files whose extension doesn't match the codec inside or have two 
+      identical "stereo" channels.
+   6. Files that are damaged or cut short.
+
+${BLD}grades${RST}:
+  ${GRN}A${RST}  ${ITA}Okay.${RST} No issues found.
+  ${CYN}B${RST}  ${ITA}Probably okay.${RST} Soft edge in the spectrum (lo-fi),
+                 identical channels, or an unusual container.
+  ${YLW}C${RST}  ${ITA}Can't tell.${RST} A hard cutoff at 19-20.6 kHz, which could 
+                 be either 256-320k mp3/aac or potentially a mastering artifact.
+  ${RED}D${RST}  ${ITA}Probably fake.${RST} A hard cutoff at 18-19 kHz.
+  ${RED}${BLD}F${RST}  ${ITA}Almost definitely fake.${RST} A hard cutoff below 
+                 18 kHz or one that moves over time (mastering filters don't do that),
+                 unused bits, wrong extension, etc.
+
+  Files that pass with an A don't get printed. Damaged, near-silent, and unreadable 
+  files don't get a grade but are reported separately.
+
+${BLD}commands${RST}:
+  purge          remove $me's leftovers on this machine (-f to force) 
+                 including venvs, containers, and docker images
+
+${BLD}positional args${RST}:
+  path           directory (searched recursively) or audio file
+
+${BLD}optional args${RST}:
+  -h, --help     show this help message and exit
+  -a, --all      print every file, including the A's
+  -j, --jobs N   parallel decodes (default: all cores)
+  --ffmpeg PATH  ffmpeg binary to use (ffprobe is expected in the same dir)
+
+${BLD}examples${RST}:
+  $me ~/Music
+  $me -a "album/01 - track.flac"
+  awake -- $me /mnt/tank/media/music   # big library: don't sleep halfway
+
+${BLD}exit status${RST}:
+  the worst grade found: 0 all A, 1 B, 2 C, 3 D, 4 F
+  a damaged or unreadable file also counts as 4
+  255 could not run
+
+${BLD}notes${RST}:
+  ffmpeg   taken from --ffmpeg or PATH; otherwise borrowed from a throwaway
+           docker container (\$FUNKCHECK_IMAGE, default $IMAGE)
+  python   needs numpy; if no python on PATH has it, a private venv is made
+           with venv-cli at $VENV
+HEREDOC
+}
+
+die() {
+  echo "${RED}error${RST}: $*" >&2
+  exit 255
+}
+
+# git bash hands native programs windows paths; say so explicitly rather than
+# trust msys to guess which arguments are paths
+native_path() {
+  if [[ "$os" == "windows" ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+install_hint() {
+  case "$os" in
+    macos)   echo "brew install ffmpeg" ;;
+    windows) echo "winget install ffmpeg" ;;
+    *)       echo "install ffmpeg with your package manager" ;;
+  esac
+}
+
+##
+# dependencies
+##
+
+# sets py to a python that can import numpy, building the venv if it has to
+find_python() {
+  local c vpy
+  for c in python3 python; do
+    if command -v "$c" >/dev/null 2>&1 \
+      && "$c" -c 'import sys, numpy; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+      py="$c"
+      return 0
+    fi
+  done
+
+  # unix venvs keep python in bin/, windows ones in Scripts/
+  for vpy in "$VENV/bin/python" "$VENV/Scripts/python.exe"; do
+    if [[ -x "$vpy" ]] && "$vpy" -c 'import numpy' >/dev/null 2>&1; then
+      py="$vpy"
+      return 0
+    fi
+  done
+
+  echo "${YLW}numpy not found${RST}: setting up a private venv at '$VENV'" >&2
+  mkdir -p "$(dirname "$VENV")"
+  venv-cli init "$VENV" >&2 || die "could not create a venv (is python 3 installed?)"
+  vpy="$VENV/bin/python"
+  [[ -x "$vpy" ]] || vpy="$VENV/Scripts/python.exe"
+  "$vpy" -m pip install --quiet --disable-pip-version-check numpy >&2 \
+    || die "could not install numpy into '$VENV'"
+  py="$vpy"
+  return 0
+}
+
+# exports FUNK_FFMPEG + FUNK_FFPROBE (local binaries) or FUNK_DOCKER (a
+# container with every root mounted read-only at /music/<n>)
+find_ffmpeg() {
+  local explicit="$1" ffmpeg ffprobe="" dir c
+  shift
+
+  ffmpeg="$explicit"
+  [[ -n "$ffmpeg" ]] || ffmpeg=$(command -v ffmpeg 2>/dev/null || true)
+  if [[ -n "$ffmpeg" ]]; then
+    [[ -x "$ffmpeg" ]] || die "'$ffmpeg' is not an executable"
+    dir=$(dirname "$ffmpeg")
+    for c in "$dir/ffprobe" "$dir/ffprobe.exe"; do
+      [[ -x "$c" ]] && ffprobe="$c"
+    done
+    [[ -n "$ffprobe" ]] || ffprobe=$(command -v ffprobe 2>/dev/null || true)
+    [[ -n "$ffprobe" ]] || die "found ffmpeg at '$ffmpeg' but no ffprobe"
+    FUNK_FFMPEG=$(native_path "$ffmpeg")
+    FUNK_FFPROBE=$(native_path "$ffprobe")
+    export FUNK_FFMPEG FUNK_FFPROBE
+    return 0
+  fi
+
+  command -v docker >/dev/null 2>&1 \
+    || die "ffmpeg not found ($(install_hint), or pass --ffmpeg)"
+  docker info >/dev/null 2>&1 \
+    || die "ffmpeg not found and docker isn't usable as this user" \
+      "($(install_hint), pass --ffmpeg, or re-run with sudo)"
+
+  echo "${YLW}no local ffmpeg${RST}: borrowing one from $IMAGE" >&2
+  local mounts=() i=0 root
+  for root in "$@"; do
+    mounts+=(-v "$(native_path "$root"):/music/$i:ro")
+    i=$((i + 1))
+  done
+  # msys would rewrite the container side of the mounts into windows paths
+  FUNK_DOCKER=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run -d --rm \
+    --network none --label "$LABEL" --entrypoint sleep "${mounts[@]}" "$IMAGE" infinity) \
+    || die "could not start $IMAGE"
+  export FUNK_DOCKER
+  return 0
+}
+
+cleanup() {
+  [[ -n "${FUNK_DOCKER:-}" ]] || return 0
+  docker rm -f "$FUNK_DOCKER" >/dev/null 2>&1 || true
+}
+
+# removes everything a run can leave behind
+purge() {
+  local force=false answer="" containers="" image="" found=false
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -h|--help) usage; exit 0 ;;
+      -f|--force) force=true; shift ;;
+      *) echo "unknown option '$1'" >&2; usage >&2; exit 255 ;;
+    esac
+  done
+
+  if [[ -f "$VENV/pyvenv.cfg" ]]; then
+    found=true
+    echo "venv        $VENV"
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    if docker info >/dev/null 2>&1; then
+      containers=$(docker ps -aq --filter "label=$LABEL")
+      image=$(docker image ls -q "$IMAGE")
+      for answer in $containers; do found=true; echo "container   $answer"; done
+      [[ -n "$image" ]] && { found=true; echo "image       $IMAGE"; }
+    else
+      echo "${YLW}warning${RST}: docker isn't usable as this user, so containers" \
+        "and the image weren't checked (re-run with sudo)" >&2
+    fi
+  fi
+
+  if [[ "$found" != "true" ]]; then
+    echo "nothing to remove"
+    return 0
+  fi
+
+  answer=""
+  while [[ "$force" != "true" && ! "$answer" =~ ^[yY]$ ]]; do
+    echo -n ">> remove all of the above? (y/N) "
+    read -r answer || answer="n"
+    if [[ -z "$answer" || "$answer" =~ ^[nN]$ ]]; then
+      echo "okay, aborting now"
+      return 0
+    fi
+  done
+
+  local status=0
+  if [[ -f "$VENV/pyvenv.cfg" ]]; then
+    venv-cli remove -f "$VENV" || status=1
+    rmdir "$(dirname "$VENV")" 2>/dev/null || true
+  fi
+  if [[ -n "$containers" ]]; then
+    # shellcheck disable=SC2086
+    if docker rm -f $containers >/dev/null; then
+      echo "${GRN}removed containers${RST}"
+    else
+      status=1
+    fi
+  fi
+  if [[ -n "$image" ]]; then
+    if docker image rm "$IMAGE" >/dev/null; then
+      echo "${GRN}removed image${RST}: $IMAGE"
+    else
+      status=1
+    fi
+  fi
+  return "$status"
+}
+
+##
+# analysis
+##
+
+# args: jobs path...
+# prints "n<SEP>total" once, then one record per file in path order:
+#   f<SEP>verdict<SEP>cutoff<SEP>format<SEP>reason<SEP>path
+analyze() {
+  "$py" - "$@" << 'PY'
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+
+SEP = "\x1f"
+EXTS = {".flac", ".wav", ".aif", ".aiff", ".ape", ".wv", ".tta", ".m4a", ".mp4",
+        ".mp3", ".aac", ".ogg", ".oga", ".opus", ".wma"}
+LOSSLESS = {"flac", "alac", "ape", "wavpack", "tta", "truehd", "mlp", "wmalossless"}
+# what each extension is expected to hold ("pcm" = any pcm_* codec); the first
+# group promises lossless, so anything else inside is a fake
+LOSSLESS_EXTS = {".flac": {"flac"}, ".wav": {"pcm"}, ".aif": {"pcm"}, ".aiff": {"pcm"},
+                 ".ape": {"ape"}, ".wv": {"wavpack"}, ".tta": {"tta"}}
+OTHER_EXTS = {".mp3": {"mp3"}, ".aac": {"aac"}, ".m4a": {"aac", "alac", "flac"},
+              ".mp4": {"aac", "alac", "flac"}, ".ogg": {"vorbis", "opus", "flac"},
+              ".oga": {"vorbis", "opus", "flac"}, ".opus": {"opus"},
+              ".wma": {"wmav1", "wmav2", "wmapro", "wmalossless"}}
+SEVERITY = ["A", "B", "C", "D", "damaged", "F"]
+# exit status is the worst of these; near-silent files don't count
+EXIT = {"A": 0, "B": 1, "C": 2, "D": 3, "F": 4, "damaged": 4, "error": 4}
+WALL_DB = 15.0      # min drop across the edge to report it at all
+STRONG_DB = 25.0    # an encoder's lowpass drops at least this much, less is
+                    # usually the recording (lo-fi interludes, voice memos)
+WANDER_HZ = 350.0   # a cutoff that moves this much over the track is probably
+                    # an encoder adapting its bandwidth not a mastering filter
+OK_ABOVE = 20600.0  # at cd rates an edge above this is normal mastering
+
+DOCKER = os.environ.get("FUNK_DOCKER")
+if DOCKER:
+    FFMPEG = ["docker", "exec", DOCKER, "ffmpeg"]
+    FFPROBE = ["docker", "exec", DOCKER, "ffprobe"]
+else:
+    FFMPEG = [os.environ["FUNK_FFMPEG"]]
+    FFPROBE = [os.environ["FUNK_FFPROBE"]]
+
+
+def probe(src):
+    out = subprocess.run(
+        FFPROBE + ["-v", "error", "-select_streams", "a:0", "-show_entries",
+                   "stream=codec_name,sample_rate,channels,bits_per_raw_sample,"
+                   "bits_per_sample,bit_rate,duration:format=bit_rate,duration",
+                   "-of", "json", src],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+    if out.returncode != 0:
+        err = out.stderr.strip()
+        raise RuntimeError(err.splitlines()[-1] if err else "ffprobe failed")
+    data = json.loads(out.stdout)
+    if not data.get("streams"):
+        raise RuntimeError("no audio stream")
+    s = data["streams"][0]
+
+    def num(*vals):
+        for v in vals:
+            try:
+                if int(v) > 0:
+                    return int(v)
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    def seconds(*vals):
+        for v in vals:
+            try:
+                if float(v) > 0:
+                    return float(v)
+            except (TypeError, ValueError):
+                pass
+        return 0.0
+
+    return {
+        "codec": s.get("codec_name", "?"),
+        "dur": seconds(s.get("duration"), data.get("format", {}).get("duration")),
+        "sr": num(s.get("sample_rate")),
+        "ch": num(s.get("channels")),
+        "bits": num(s.get("bits_per_raw_sample"), s.get("bits_per_sample")),
+        "kbps": num(s.get("bit_rate"), data.get("format", {}).get("bit_rate")) // 1000,
+    }
+
+
+def decode(src, sr, ch):
+    """Streams the decode once and measures everything the checks need."""
+    nfft = 4096 * 2 ** max(0, math.ceil(math.log2(sr / 48000)))
+    win = np.hanning(nfft).astype(np.float32)[None, :, None]
+    acc = np.zeros(nfft // 2 + 1)
+    blocks = []  # one mean spectrum per read (~1.5 s), for how the cutoff moves
+    frames = 0
+    samples = 0
+    sumsq = 0.0
+    diffsq = 0.0
+    orbits = 0
+
+    # stderr goes to a file: a badly damaged file can complain enough to fill
+    # a pipe nobody is reading yet
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(
+            FFMPEG + ["-v", "error", "-nostdin", "-i", src, "-map", "0:a:0",
+                      "-f", "s32le", "-c:a", "pcm_s32le", "-"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
+        block = nfft * ch * 4 * 16
+        while True:
+            buf = proc.stdout.read(block)
+            if not buf:
+                break
+            x = np.frombuffer(buf[:len(buf) // (4 * ch) * 4 * ch], dtype="<i4").reshape(-1, ch)
+            if not len(x):
+                continue
+            samples += len(x)
+            orbits |= int(np.bitwise_or.reduce(x, axis=None))
+            wide = x.astype(np.float64) / 2147483648.0
+            sumsq += float((wide * wide).sum())
+            if ch == 2:
+                side = wide[:, 0] - wide[:, 1]
+                diffsq += float((side * side).sum())
+            n = len(x) // nfft
+            if n:
+                f = x[:n * nfft].reshape(n, nfft, ch).astype(np.float32) / 2147483648.0
+                spec = (np.abs(np.fft.rfft(f * win, axis=1)) ** 2).sum(axis=(0, 2))
+                acc += spec
+                frames += n * ch
+                blocks.append(spec / (n * ch))
+        rc = proc.wait()
+        errf.seek(0)
+        errors = [re.sub(r" @ 0x[0-9a-f]+", "", line.strip())
+                  for line in errf.read().decode("utf-8", "replace").splitlines()
+                  if line.strip()]
+
+    if not frames:
+        raise RuntimeError(errors[-1] if errors else "decode failed" if rc else "too short")
+    if rc and not errors:
+        errors = ["decoder gave up (exit %d)" % rc]
+    return {
+        "freqs": np.fft.rfftfreq(nfft, 1 / sr),
+        "db": 10 * np.log10(acc / frames + 1e-30),
+        "blocks": 10 * np.log10(np.array(blocks) + 1e-30),
+        "rms": 10 * math.log10(sumsq / (samples * ch) + 1e-30),
+        "used": 32 - ((orbits & -orbits).bit_length() - 1) if orbits else 0,
+        "seconds": samples / sr,
+        # identical channels; lossy joint stereo leaves rounding dust, so not == 0
+        "mono": ch == 2 and sumsq > 0 and diffsq <= sumsq * 1e-9,
+        "errors": errors,
+    }
+
+
+def find_wall(freqs, db, lo=8000.0, hi=None):
+    """Steepest edge between lo and hi: (frequency, drop in dB) or None.
+
+    Compares the median level in 500 Hz just below a point with 500 Hz just
+    above it. Music rolls off gradually; an encoder's lowpass falls off a cliff.
+    """
+    grid = np.arange(lo, min(hi or freqs[-1], freqs[-1] - 650), 50.0)
+    if not len(grid):
+        return None
+    drops = np.empty(len(grid))
+    for i, f in enumerate(grid):
+        below = db[(freqs >= f - 600) & (freqs < f - 100)]
+        above = db[(freqs >= f + 150) & (freqs < f + 650)]
+        drops[i] = np.median(below) - np.median(above)
+    best = drops.max()
+    if best < WALL_DB:
+        return None
+    return float(grid[drops >= best - 1].mean()), float(best)
+
+
+def wander(dec, f):
+    """How far the cutoff near f moves over the track: (low, high) in Hz or None."""
+    freqs, blocks = dec["freqs"], dec["blocks"]
+    band = (freqs >= f - 2400) & (freqs < f - 400)
+    level = blocks[:, band].mean(axis=1)
+    found = []
+    for spec in blocks[level >= np.median(level) - 10]:  # quiet passages have no edge to find
+        w = find_wall(freqs, spec, f - 3000, f + 1000)
+        if w:
+            found.append(w[0])
+    if len(found) < 8:
+        return None
+    low, high = np.percentile(found, [10, 90])
+    return float(low), float(high)
+
+
+def lossy_guess(f):
+    for limit, name in ((15500, "<=112k"), (16600, "~128k"), (18000, "~160k"),
+                        (19100, "~192k"), (20000, "~256k")):
+        if f < limit:
+            return name
+    return "~320k"
+
+
+def clock(secs):
+    return "%d:%02d" % (secs // 60, secs % 60)
+
+
+def integrity(ext, info, dec):
+    """Findings that have nothing to do with the spectrum."""
+    out = []
+    codec = info["codec"]
+    family = "pcm" if codec.startswith("pcm_") else codec
+    if ext in LOSSLESS_EXTS and family not in LOSSLESS_EXTS[ext]:
+        fake = family not in LOSSLESS and family != "pcm"
+        out.append(("F" if fake else "B", "%s audio in a %s file" % (codec, ext)))
+    elif ext in OTHER_EXTS and family not in OTHER_EXTS[ext]:
+        out.append(("B", "%s audio in a %s file" % (codec, ext)))
+
+    if dec["errors"]:
+        more = len(dec["errors"]) - 1
+        out.append(("damaged", "decode errors: %s%s" % (
+            dec["errors"][-1][:100], " (+%d more)" % more if more else "")))
+    # bare mp3 and adts streams only estimate their length, so can't be held to it
+    dur = info["dur"]
+    if codec != "mp3" and ext != ".aac" and dur and dec["seconds"] < dur - max(1.0, 0.01 * dur):
+        out.append(("damaged", "truncated: %s of %s decodes" % (clock(dec["seconds"]), clock(dur))))
+    return out
+
+
+def spectral(info, wall, dec):
+    """Findings from the spectrum and the samples themselves."""
+    out = []
+    sr, codec = info["sr"], info["codec"]
+    lossless = codec in LOSSLESS or codec.startswith("pcm_")
+    f = wall[0] if wall else None
+
+    strong = bool(wall) and wall[1] >= STRONG_DB
+    soft = ("B", "soft edge at %.1f kHz, more likely the recording than an encoder" % ((f or 0) / 1000))
+
+    if not lossless:
+        kbps = info["kbps"]
+        if strong and ((kbps >= 224 and f < 18500) or (kbps >= 150 and f < 15800)):
+            out.append(("F", "%dk file with the bandwidth of a %s mp3" % (kbps, lossy_guess(f))))
+    else:
+        upsampled = [std for std in (44100, 48000, 88200, 96000)
+                     if f and std < sr and sr > 48000 and 0.93 * std / 2 <= f <= 1.01 * std / 2]
+        if f and upsampled and f >= 19000:
+            out.append(("F", "upsampled from %g kHz" % (upsampled[0] / 1000)) if strong else soft)
+        elif f and f < OK_ABOVE and not strong:
+            out.append(soft)
+        elif f and f < OK_ABOVE:
+            guess = lossy_guess(f)
+            moved = wander(dec, f)
+            if moved and moved[1] - moved[0] >= WANDER_HZ:
+                out.append(("F", "lossy source, like a %s mp3: the cutoff moves between %.1f and %.1f kHz" % (
+                    guess, moved[0] / 1000, moved[1] / 1000)))
+            elif f < 18000:
+                out.append(("F", "lossy source, like a %s mp3" % guess))
+            elif f < 19100:
+                out.append(("D", "probably a lossy source, like a %s mp3" % guess))
+            else:
+                out.append(("C", "hard cutoff: a %s mp3 or aac would do this, and so would some mastering" % guess))
+        if info["bits"] >= 24 and 0 < dec["used"] <= 16:
+            out.append(("F", "%d-bit file, only %d bits used" % (info["bits"], dec["used"])))
+
+    if dec["mono"]:
+        out.append(("B", "both channels identical (mono in a stereo file)"))
+    return out
+
+
+def check(path, src):
+    try:
+        info = probe(src)
+        if not info["sr"] or not info["ch"]:
+            raise RuntimeError("no sample rate")
+        dec = decode(src, info["sr"], info["ch"])
+        fmt = "%s %gk" % (info["codec"], info["sr"] / 1000)
+        fmt += "/%d" % info["bits"] if info["bits"] else " %dkbps" % info["kbps"]
+
+        findings = integrity(os.path.splitext(path)[1].lower(), info, dec)
+        cut = ""
+        if dec["rms"] >= -70:
+            wall = find_wall(dec["freqs"], dec["db"])
+            cut = "%.1f kHz -%.0fdB" % (wall[0] / 1000, wall[1]) if wall else "no cutoff"
+            findings += spectral(info, wall, dec)
+        elif not findings:
+            return "skip", "", fmt, "near silent"
+
+        verdict = max((v for v, _ in findings), key=SEVERITY.index, default="A")
+        return verdict, cut, fmt, "; ".join(r for _, r in findings)
+    except Exception as e:  # one bad file must not stop the run
+        return "error", "", "", str(e)
+
+
+def main():
+    # same bytes on every platform: bash reads these records back
+    sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape", newline="\n")
+    jobs = int(sys.argv[1]) or os.cpu_count() or 2
+
+    # (display name, real path, what ffmpeg is told to open)
+    files = []
+    args = sys.argv[2:]
+    for i, arg in enumerate(args):
+        arg = os.path.realpath(arg)
+        if os.path.isdir(arg):
+            root = arg
+            found = sorted(
+                os.path.join(d, n) for d, _, names in os.walk(arg) for n in names
+                if os.path.splitext(n)[1].lower() in EXTS and not n.startswith("._"))
+        else:
+            root = os.path.dirname(arg)
+            found = [arg]
+        for path in found:
+            rel = os.path.relpath(path, root)
+            src = "/music/%d/%s" % (i, rel.replace(os.sep, "/")) if DOCKER else path
+            files.append((rel if len(args) == 1 and os.path.isdir(arg) else path, path, src))
+
+    print("n", len(files), sep=SEP, flush=True)
+    worst = 0
+    with ThreadPoolExecutor(max(1, jobs)) as pool:
+        results = pool.map(lambda f: check(f[1], f[2]), files)
+        for (name, _, _), (verdict, cut, fmt, reason) in zip(files, results):
+            worst = max(worst, EXIT.get(verdict, 0))
+            print("f", verdict, cut, fmt, reason.replace("\n", " "), name, sep=SEP, flush=True)
+    sys.exit(worst)
+
+
+try:
+    main()
+except KeyboardInterrupt:
+    sys.exit(130)
+except Exception:
+    import traceback
+    traceback.print_exc()
+    sys.exit(255)  # crashes get their own exit code
+PY
+}
+
+# reads the analyzer's records on stdin; prints the report
+render() {
+  local show_all="$1" kind verdict cut fmt reason path clr
+  local total=0 seen=0 n_a=0 n_b=0 n_c=0 n_d=0 n_f=0 n_damaged=0 n_skip=0 n_error=0
+  local progress=false
+  [ -t 2 ] && progress=true
+
+  while IFS="$SEP" read -r kind verdict cut fmt reason path; do
+    if [[ "$kind" == "n" ]]; then
+      total="$verdict"
+      continue
+    fi
+    [[ "$kind" == "f" ]] || continue
+
+    seen=$((seen + 1))
+    clr=""
+    case "$verdict" in
+      A)       n_a=$((n_a + 1)); clr="$GRN" ;;
+      B)       n_b=$((n_b + 1)); clr="$CYN" ;;
+      C)       n_c=$((n_c + 1)); clr="$YLW" ;;
+      D)       n_d=$((n_d + 1)); clr="$RED" ;;
+      F)       n_f=$((n_f + 1)); clr="$RED$BLD" ;;
+      damaged) n_damaged=$((n_damaged + 1)); clr="$MGN" ;;
+      skip)    n_skip=$((n_skip + 1)) ;;
+      *)       n_error=$((n_error + 1)); clr="$MGN" ;;
+    esac
+
+    if [[ "$show_all" == "true" || ! "$verdict" =~ ^(A|skip)$ ]]; then
+      [[ "$progress" == "true" ]] && printf '\r\033[K' >&2
+      printf '%s%-7s%s  %-15s  %-18s  %s\n' "$clr" "$verdict" "$RST" "$cut" "$fmt" "$path"
+      [[ -n "$reason" ]] && printf '         %s\n' "$reason"
+    fi
+    [[ "$progress" == "true" ]] && printf '\r\033[K%s/%s' "$seen" "$total" >&2
+  done
+  [[ "$progress" == "true" ]] && printf '\r\033[K' >&2
+
+  if [[ "$total" -eq 0 ]]; then
+    echo "no audio files found" >&2
+    return 0
+  fi
+
+  local noun="files"
+  [[ "$total" -eq 1 ]] && noun="file"
+  local summary="${BLD}$total $noun${RST}:"
+  [[ "$n_f" -gt 0 ]] && summary+=" ${RED}${BLD}$n_f F${RST},"
+  [[ "$n_d" -gt 0 ]] && summary+=" ${RED}$n_d D${RST},"
+  [[ "$n_c" -gt 0 ]] && summary+=" ${YLW}$n_c C${RST},"
+  [[ "$n_b" -gt 0 ]] && summary+=" ${CYN}$n_b B${RST},"
+  [[ "$n_a" -gt 0 ]] && summary+=" ${GRN}$n_a A${RST},"
+  [[ "$n_damaged" -gt 0 ]] && summary+=" ${MGN}$n_damaged damaged${RST},"
+  [[ "$n_skip" -gt 0 ]] && summary+=" $n_skip skipped,"
+  [[ "$n_error" -gt 0 ]] && summary+=" ${MGN}$n_error unreadable${RST},"
+  echo
+  echo "${summary%,}"
+  return 0
+}
+
+##
+# main
+##
+
+os=""
+py=""
+
+main() {
+  if [[ "${1:-}" == "purge" ]]; then
+    shift
+    purge "$@"
+    exit $?
+  fi
+
+  local show_all=false jobs=0 ffmpeg="" positional=()
+
+  # parse arguments
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -h|--help) usage; exit 0 ;;
+      -a|--all) show_all=true; shift ;;
+      -j|--jobs|--ffmpeg)
+        if [[ $# -lt 2 ]]; then
+          echo "${RED}error${RST}: $1 needs a value" >&2; exit 255
+        fi
+        if [[ "$1" == "--ffmpeg" ]]; then ffmpeg="$2"; else jobs="$2"; fi
+        shift; shift ;;
+      --) shift; positional+=("$@"); break ;;
+      -*) echo "unknown option '$1'" >&2; usage >&2; exit 255 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+
+  if [[ ${#positional[@]} -eq 0 ]]; then
+    echo "missing required argument <path>" >&2; usage >&2; exit 255
+  fi
+  [[ "$jobs" =~ ^[0-9]+$ ]] || die "can't read '$jobs' as a number of jobs"
+
+  # whatsmyos exits nonzero on an os it doesn't recognize; that's fine here
+  os=$(whatsmyos) || os="unknown"
+
+  # the directory each path lives in (what a container would need mounted)
+  local p roots=() paths=()
+  for p in "${positional[@]}"; do
+    if [[ -d "$p" ]]; then
+      roots+=("$(cd "$p" && pwd -P)")
+    elif [[ -f "$p" ]]; then
+      roots+=("$(cd "$(dirname "$p")" && pwd -P)")
+    else
+      die "'$p': no such file or directory"
+    fi
+    paths+=("$(native_path "$p")")
+  done
+
+  find_python
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+  find_ffmpeg "$ffmpeg" "${roots[@]}"
+
+  local status=0
+  analyze "$jobs" "${paths[@]}" | render "$show_all" || status=$?
+  exit "$status"
+}
+
+main "$@"
