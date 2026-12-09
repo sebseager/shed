@@ -29,6 +29,14 @@ These rules apply to everything you write, including messages to me, documentati
 - Check the current state before any change that is hard to undo, such as deleting or overwriting files.
 - Never repeat the value of a password, key, or token in chat, code, docs, or commits. Refer to where it is stored instead.
 
+## Subagents
+
+- Unless I instruct you to do otherwise, choose appropriate models when creating subagents. Some examples:
+    - Haiku: simple mechanical tasks, where speed matters more than reasoning or judgment ("find every file that references X")
+    - Sonnet: executing well-defined plans, basic reasoning, and lower-stakes implementation ("explain how this library works", "implement this function", "follow these steps and report back", "summarize this file")
+    - Opus: higher-stakes implementation, analysis, debugging, and anything requiring architectural judgment or small-scale planning ("find and fix this intermittent bug", "review this implementation for flaws")
+    - Fable: research, orchestration, coordination, oversight, and anything that causes Opus to spin its wheels
+
 ## Coding Guidelines
 
 - Avoid over-engineering. Start simple and increase complexity *with intent*, instead of adding unnecessary abstraction early or "in case".
@@ -36,6 +44,12 @@ These rules apply to everything you write, including messages to me, documentati
 - When debugging a problem, do targeted testing to discover the root cause. Avoid letting "bandaids" pile up. They're okay during testing, but a system becomes fragile when its logic is driven by edge cases.
 - If two attempts at a fix fail, stop and re-examine your assumptions before trying a third time.
 - Clean up after yourself as you work. For projects in early development, or where I'm the only user, prefer clean interface/functionality cutovers over leaving legacy code or compatibility wrappers lying around. This does not apply if other users or projects depend on the codebase -- ask if you're not sure what to do.
+
+## Research
+
+- When asked to help with research in any fast-moving field, *do not rely on your memory* to orient yourself. What you remember is likely to be old news. Look online to learn about the real state-of-the-art (SoTA).
+- Glancing at summaries or abstracts is okay during initial exploration, but before relying on any source as evidence, you (or your subagent) must have actually read the relevant text.
+- For literature review efforts, you are encouraged to download sources (as text or PDF) in a git-ignored directory to prevent repeated searches.
 
 ## Tooling
 
