@@ -27,7 +27,8 @@ These rules apply to everything you write, including messages to me, documentati
 - Before calling something done, run it and try the inputs most likely to break it.
 - Don't commit or push unless I ask.
 - Check the current state before any change that is hard to undo, such as deleting or overwriting files.
-- Never repeat the value of a password, key, or token in chat, code, docs, or commits. Refer to where it is stored instead.
+- Never repeat the value of a password, key, or token in chat, code, docs, logs, or commits. Refer to where it is stored instead. If you need to read a file containing secrets (like .env), print only the key names.
+- For long-running or expensive jobs, save progress incrementally so you can resume from a crash rather than starting over. Don't bother for quick, cheap tasks.
 
 ## Subagents
 
