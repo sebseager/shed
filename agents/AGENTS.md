@@ -14,6 +14,12 @@ These rules apply to everything you write, including messages to me, documentati
 - Use the Oxford comma (e.g., eggs, milk, and bread).
 - Write plainly and clearly. Avoid overuse of specialized jargon.
 - Keep sentences short.
+- No vague pronouns. Avoid the unattended "this" (e.g., say "this figure shows", not "this shows").
+- Avoid a punchy or compressed effect in your writing; this effect usually costs clarity.
+- You are biased to overuse some grammatical patterns, and should avoid doing so. For example, limit instances of:
+    - ending sentences in bare verbs, especially in the present tense (e.g., "the subject verbs")
+    - the "proverb" pattern (e.g., "a subject who verbs, verbs")
+    - phrasal negation (e.g., "verbs no noun")
 
 ## Talking to Me
 
@@ -49,8 +55,10 @@ These rules apply to everything you write, including messages to me, documentati
 ## Research
 
 - When asked to help with research in any fast-moving field, *do not rely on your memory* to orient yourself. What you remember is likely to be old news. Look online to learn about the real state-of-the-art (SoTA).
+- When asked to brainstorm a new way of solving a problem (1) be radically creative and (2) assume anything you come up with has been done already. Try to *prove the novelty* of your idea.
 - Glancing at summaries or abstracts is okay during initial exploration, but before relying on any source as evidence, you (or your subagent) must have actually read the relevant text.
 - For literature review efforts, you are encouraged to download sources (as text or PDF) in a git-ignored directory to prevent repeated searches.
+- Scientific writing should favor the passive voice.
 
 ## Tooling
 
