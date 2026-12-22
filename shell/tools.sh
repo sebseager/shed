@@ -2,6 +2,11 @@
 # shared tool integrations (bash/zsh)
 ##
 
+# Rust / Cargo
+if [ -r "$HOME/.cargo/env" ]; then
+    . "$HOME/.cargo/env"
+fi
+
 # make less peek inside archives and other non-text files
 if command -v lesspipe >/dev/null 2>&1; then
     eval "$(SHELL=/bin/sh lesspipe)"
